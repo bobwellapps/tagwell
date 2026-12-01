@@ -30,7 +30,8 @@ FLAC, MP3, M4A (AAC/ALAC), OGG Vorbis and Opus files, one song or a whole album 
   from the [Cover Art Archive](https://coverartarchive.org) (MusicBrainz)
 - Not in the Cover Art Archive? Search the web for the cover in your own browser, then drag
   the picture into Tagwell or copy and paste it
-- Lyrics: download plain or time-synced lyrics from [LRCLIB](https://lrclib.net)
+- Lyrics: download plain or time-synced lyrics from [LRCLIB](https://lrclib.net), choose
+  between the versions it has for a song, and save lyrics as `.lrc` or `.txt` files
 - Drag files or folders onto the window, or open several files from your file manager into
   the same window
 - Follows your desktop's colours, font and icons on KDE Plasma, and light or dark mode elsewhere
@@ -97,6 +98,8 @@ entry is in `packaging/tagwell.desktop`.
 | Change the cover | Import…, Export…, Remove or Find Cover Online… under the picture |
 | Use a cover from the web | Find Cover Online… → Search the Web…, then drag the picture in; or drag a picture from your browser straight onto Tagwell |
 | Get lyrics | Lyrics… under the tag list |
+| Choose another version of the lyrics | Select the song in the lyrics window and pick one from the Version list |
+| Save lyrics as a file | Select the songs and press Export Lyrics… (`.lrc` keeps the timing, `.txt` is plain text) |
 | Save | Save, or Ctrl+S (saves every changed file) |
 
 Presets are kept in `~/.config/tagwell/presets.json` (for the snap,

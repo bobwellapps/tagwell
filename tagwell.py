@@ -208,7 +208,7 @@ class Pic:
 
 
 # ---------------------------------------------------------------- online covers
-USER_AGENT = "Tagwell/1.2 (https://github.com/bobwellapps/tagwell)"
+USER_AGENT = "Tagwell/1.3 (https://github.com/bobwellapps/tagwell)"
 SIZES = ["Medium (500 px)", "Large (1200 px)", "Original (full size)"]
 SIZE_KEYS = ["medium", "large", "largest"]
 
@@ -913,18 +913,38 @@ def lrc_to_plain(synced):
     return "\n".join(out).strip()
 
 
+def current_lyrics(f):
+    """The lyrics a file has, or "" (an emptied LYRICS tag counts as none)."""
+    return next((v for v in f.values("LYRICS") if v.strip()), "")
+
+
 def _lrclib_pick(found):
     synced = (found.get("syncedLyrics") or "").strip()
     plain = (found.get("plainLyrics") or "").strip() or (lrc_to_plain(synced) if synced else "")
     return {"synced": synced, "plain": plain,
             "instrumental": bool(found.get("instrumental")) and not (synced or plain),
             "match": f"{found.get('artistName', '')} – {found.get('trackName', '')}",
-            "album": found.get("albumName") or ""}
+            "album": found.get("albumName") or "",
+            "duration": found.get("duration") or 0,
+            "id": found.get("id")}
 
 
 def lookup_lyrics(artist, title, album, duration):
-    """Find lyrics on LRCLIB. None if there aren't any."""
-    # 1. Exact match on artist, title, album and length.
+    """Every version of the lyrics LRCLIB has for a track, closest length first."""
+    versions, seen = [], set()
+
+    def add(found, exact=False):
+        if not (found.get("syncedLyrics") or found.get("plainLyrics") or found.get("instrumental")):
+            return
+        length = found.get("duration") or 0
+        if not exact and duration and length and abs(length - duration) > 5:
+            return  # a live or extended version
+        key = found.get("id") or (found.get("artistName"), found.get("trackName"),
+                                  found.get("albumName"), length)
+        if key not in seen:
+            seen.add(key)
+            versions.append(_lrclib_pick(found))
+
     params = {"artist_name": artist, "track_name": title}
     if album:
         params["album_name"] = album
@@ -932,27 +952,21 @@ def lookup_lyrics(artist, title, album, duration):
         params["duration"] = str(int(round(duration)))
     try:
         data = json.loads(http_get(f"{LRCLIB}/get?" + urllib.parse.urlencode(params)))
-        if isinstance(data, dict) and (data.get("syncedLyrics") or data.get("plainLyrics")
-                                       or data.get("instrumental")):
-            return _lrclib_pick(data)
+        if isinstance(data, dict):
+            add(data, exact=True)
     except urllib.error.HTTPError as e:
         if e.code != 404:
             raise
-    # 2. Search by artist and title, taking the closest length (avoids live or
-    #    extended versions).
-    q = urllib.parse.urlencode({"artist_name": artist, "track_name": title})
-    results = json.loads(http_get(f"{LRCLIB}/search?" + q))
-    best, best_gap = None, None
-    for r in results if isinstance(results, list) else []:
-        if not (r.get("syncedLyrics") or r.get("plainLyrics") or r.get("instrumental")):
-            continue
-        gap = abs((r.get("duration") or 0) - duration) if duration and r.get("duration") else 0
-        if duration and r.get("duration") and gap > 5:
-            continue
-        score = (gap, 0 if r.get("syncedLyrics") else 1)
-        if best is None or score < best_gap:
-            best, best_gap = r, score
-    return _lrclib_pick(best) if best else None
+    searches = [{"artist_name": artist, "track_name": title}, {"q": f"{artist} {title}"}]
+    for i, query in enumerate(searches):
+        if i and len(versions) > 1:
+            break
+        results = json.loads(http_get(f"{LRCLIB}/search?" + urllib.parse.urlencode(query)))
+        for r in results if isinstance(results, list) else []:
+            add(r)
+    gap = lambda v: abs(v["duration"] - duration) if duration and v["duration"] else 0
+    versions.sort(key=lambda v: (gap(v), 0 if v["synced"] else 1))
+    return versions
 
 
 class _LyricsBridge(QObject):
@@ -970,7 +984,8 @@ class LyricsDialog(QDialog):
         self.setWindowTitle("Download lyrics")
         self.resize(1060, 660)
         self.files = files
-        self.found = {}   # row -> result dict
+        self.found = {}   # row -> versions LRCLIB has for it
+        self.pick = {}    # row -> version chosen by hand (otherwise the best one)
         self.state = {}   # row -> pending / found / instrumental / notfound / error / skipped
         self.note = {}    # row -> message shown for rows without lyrics
         self.batch_done = 0
@@ -1018,7 +1033,22 @@ class LyricsDialog(QDialog):
         self.tree.header().setStretchLastSection(True)
         self.tree.setColumnWidth(0, 130)
         self.tree.setColumnWidth(1, 210)
-        split.addWidget(self.tree)
+        left = QWidget()
+        left_lay = QVBoxLayout(left)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.addWidget(self.tree, 1)
+        version_row = QHBoxLayout()
+        version_row.addWidget(QLabel("Version:"))
+        self.version_box = QComboBox()
+        self.version_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.version_box.setMinimumContentsLength(30)
+        self.version_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.version_box.setToolTip("LRCLIB can have several versions of a song's lyrics "
+                                    "(different albums, lengths or timings)")
+        self.version_box.activated.connect(self._version_chosen)
+        version_row.addWidget(self.version_box, 1)
+        left_lay.addLayout(version_row)
+        split.addWidget(left)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
         self.preview.setPlaceholderText("Select a file to preview its lyrics")
@@ -1079,6 +1109,7 @@ class LyricsDialog(QDialog):
         for row in rows:
             self.state[row] = "pending"
             self.found.pop(row, None)
+            self.pick.pop(row, None)
             self.note.pop(row, None)
             item = self.tree.topLevelItem(row)
             item.setText(2, "Looking up…")
@@ -1102,10 +1133,11 @@ class LyricsDialog(QDialog):
             return
         self.batch_done += 1
         self.progress.setValue(self.batch_done)
-        if result and (result["synced"] or result["plain"]):
-            self.found[row] = result
+        versions = [v for v in result or [] if v["synced"] or v["plain"]]
+        if versions:
+            self.found[row] = versions
             self.state[row] = "found"
-        elif result and result["instrumental"]:
+        elif any(v["instrumental"] for v in result or []):
             self.state[row] = "instrumental"
             self.note[row] = "Instrumental — no lyrics"
         elif error == "missing tags":
@@ -1131,13 +1163,66 @@ class LyricsDialog(QDialog):
         return any(s == "pending" for s in self.state.values())
 
     # ---- choosing
+    def _gap(self, row, version):
+        length = self._query(self.files[row])[3]
+        return abs(version["duration"] - length) if length and version["duration"] else 0
+
+    def _best(self, row):
+        """The version used unless one is picked by hand."""
+        versions = self.found[row]
+        closest = min(self._gap(row, v) for v in versions)
+        if self.synced_radio.isChecked():
+            # a synced version is worth a few seconds of difference in length
+            return min(versions, key=lambda v: (
+                0 if v["synced"] and self._gap(row, v) <= closest + 3 else 1, self._gap(row, v)))
+        return min(versions, key=lambda v: self._gap(row, v))
+
+    def _version(self, row):
+        versions = self.found.get(row)
+        if not versions:
+            return None
+        i = self.pick.get(row)
+        return versions[i] if i is not None and i < len(versions) else self._best(row)
+
     def chosen_text(self, row):
-        r = self.found.get(row)
+        r = self._version(row)
         if not r:
             return ""
         if self.synced_radio.isChecked() and r["synced"]:
             return r["synced"]
         return r["plain"]
+
+    @staticmethod
+    def _describe(v):
+        secs = int(round(v["duration"]))
+        parts = [v["match"], v["album"], f"{secs // 60}:{secs % 60:02d}" if secs else "",
+                 "synced" if v["synced"] else "plain only"]
+        return " · ".join(p for p in parts if p)
+
+    def _version_chosen(self, index):
+        item = self.tree.currentItem()
+        if not item:
+            return
+        row = item.data(0, Qt.UserRole)
+        data = self.version_box.itemData(index)
+        if data is None:
+            self.pick.pop(row, None)
+        else:
+            self.pick[row] = data
+        self._refresh_rows()
+
+    def _fill_version_box(self, row):
+        box = self.version_box
+        box.blockSignals(True)
+        box.clear()
+        versions = self.found.get(row, [])
+        if versions:
+            box.addItem("Best match (automatic)", None)
+            for i, v in enumerate(versions):
+                box.addItem(self._describe(v), i)
+            box.setCurrentIndex(0 if row not in self.pick else self.pick[row] + 1)
+        box.setEnabled(len(versions) > 1)
+        box.blockSignals(False)
 
     def to_apply(self):
         """[(file, lyrics)] for the files that will get lyrics."""
@@ -1146,7 +1231,7 @@ class LyricsDialog(QDialog):
             text = self.chosen_text(row)
             if not text:
                 continue
-            if f.values("LYRICS") and not self.replace_check.isChecked():
+            if current_lyrics(f) and not self.replace_check.isChecked():
                 continue
             out.append((f, text))
         return out
@@ -1158,12 +1243,15 @@ class LyricsDialog(QDialog):
             item = self.tree.topLevelItem(row)
             state = self.state.get(row)
             if state == "found":
-                r = self.found[row]
+                r = self._version(row)
                 kind = ("Time-synced lyrics" if self.synced_radio.isChecked() and r["synced"]
                         else "Plain lyrics")
                 lines = sum(1 for l in self.chosen_text(row).split("\n") if l.strip())
                 status = f"✓ {kind} ({lines} line{'s' if lines != 1 else ''})"
-                if f.values("LYRICS") and not self.replace_check.isChecked():
+                if self.synced_radio.isChecked() and not r["synced"] and \
+                        any(v["synced"] for v in self.found[row]):
+                    status += " — a synced version exists, see Version"
+                if current_lyrics(f) and not self.replace_check.isChecked():
                     status += " — file already has lyrics, kept"
                 item.setForeground(2, self.palette().text())
             elif row in self.note:
@@ -1228,14 +1316,15 @@ class LyricsDialog(QDialog):
         if not item:
             return
         row = item.data(0, Qt.UserRole)
+        self._fill_version_box(row)
         text = self.chosen_text(row)
-        r = self.found.get(row)
+        r = self._version(row)
         head = ""
         if r:
             head = f"Matched: {r['match']}" + (f"  ({r['album']})" if r["album"] else "") + "\n\n"
-        elif self.files[row].values("LYRICS"):
+        elif current_lyrics(self.files[row]):
             head = "Lyrics already in the file:\n\n"
-            text = self.files[row].values("LYRICS")[0]
+            text = current_lyrics(self.files[row])
         elif row in self.note and self.state.get(row) != "pending":
             head = self.note[row].replace("⟳ ", "")
         self.preview.setPlainText(head + text if (head or text) else "")
@@ -1923,7 +2012,7 @@ class PresetDialog(QDialog):
         self.accept()
 
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 # ---------------------------------------------------------------- look and feel
 APP_NAME = "Tagwell"
@@ -2618,6 +2707,9 @@ class TagEditor(QMainWindow):
                             ("view-media-lyrics", "text-x-generic"), None, None,
                             "Look up lyrics for the selected files on LRCLIB and add them "
                             "as the LYRICS tag")
+        self.act_export_lyrics = A("Export Lyrics…", self.export_lyrics,
+                                   ("document-export", "document-save-as"), None, None,
+                                   "Save the lyrics of the selected files as .lrc or .txt files")
         self.act_import_pic = A("Import Picture…", self.import_picture_dialog,
                                 ("document-import", "insert-image"), None, None,
                                 "Embed an image in every selected file "
@@ -2910,6 +3002,7 @@ class TagEditor(QMainWindow):
         btns.addWidget(_mirror_button(self.act_move_down, "Move Down", icon_only=True))
         btns.addSpacing(8)
         btns.addWidget(_mirror_button(self.act_lyrics, "Lyrics…"))
+        btns.addWidget(_mirror_button(self.act_export_lyrics, "Export Lyrics…"))
         btns.addStretch(1)
         save = QPushButton(icon("document-save", fallback=QStyle.SP_DialogSaveButton), "Save")
         save.setObjectName("primary")
@@ -3674,7 +3767,8 @@ class TagEditor(QMainWindow):
                 "files; hover to see each file's value.")
             self.info_label.setToolTip("")
         for w in (self.tag_combo, self.value_edit, self.add_btn, self.act_add_tag,
-                  self.act_rename, self.act_copy, self.act_remove_tag, self.act_lyrics):
+                  self.act_rename, self.act_copy, self.act_remove_tag, self.act_lyrics,
+                  self.act_export_lyrics):
             w.setEnabled(n > 0)
         has_row = n > 0 and self.table.rowCount() > 0
         for a in (self.act_rename, self.act_copy, self.act_remove_tag, self.act_clear_value):
@@ -4040,6 +4134,57 @@ tags can only be moved (and put in the preset's order) in FLAC, OGG and Opus fil
         n = len(chosen)
         self.statusBar().showMessage(
             f"Lyrics added to {n} file{'s' if n != 1 else ''} — not saved yet", 8000)
+
+    def export_lyrics(self):
+        """Save the lyrics of the selected files as .lrc or .txt files."""
+        files = [f for f in self.selected_files() if current_lyrics(f)]
+        if not files:
+            QMessageBox.information(self, "Export lyrics", "The selected files have no lyrics.")
+            return
+
+        def render(f, ext):
+            text = current_lyrics(f).replace("\r\n", "\n").strip()
+            return (lrc_to_plain(text) if ext == ".txt" else text) + "\n"
+
+        def write(path, text):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+        try:
+            if len(files) == 1:
+                f = files[0]
+                start = os.path.splitext(f.path)[0] + ".lrc"
+                dest, chosen = QFileDialog.getSaveFileName(
+                    self, "Export lyrics", start, "Synced lyrics (*.lrc);;Text file (*.txt)")
+                if not dest:
+                    return
+                ext = os.path.splitext(dest)[1].lower()
+                if ext not in (".lrc", ".txt"):
+                    ext = ".txt" if "txt" in chosen else ".lrc"
+                    dest += ext
+                write(dest, render(f, ext))
+                self.statusBar().showMessage(f"Lyrics saved to {dest}", 8000)
+                return
+
+            choice, ok = QInputDialog.getItem(
+                self, "Export lyrics", "Save lyrics next to the music files as:",
+                ["LRC (.lrc)", "Text (.txt)"], 0, False)
+            if not ok:
+                return
+            ext = ".lrc" if choice.startswith("LRC") else ".txt"
+            targets = [(f, os.path.splitext(f.path)[0] + ext) for f in files]
+            existing = [t for _, t in targets if os.path.exists(t)]
+            if existing and QMessageBox.question(
+                    self, "Export lyrics",
+                    f"{len(existing)} file{'s' if len(existing) != 1 else ''} already exist "
+                    "and will be replaced. Continue?") != QMessageBox.Yes:
+                return
+            for f, dest in targets:
+                write(dest, render(f, ext))
+            self.statusBar().showMessage(
+                f"Lyrics saved for {len(targets)} files, next to the music files", 8000)
+        except OSError as e:
+            QMessageBox.warning(self, "Export lyrics", f"Couldn't save the lyrics:\n{e}")
 
     def _selection_id(self, files):
         return (tuple(id(f) for f in files), self.store.active)
