@@ -30,8 +30,8 @@ FLAC, MP3, M4A (AAC/ALAC), OGG Vorbis and Opus files, one song or a whole album 
   from the [Cover Art Archive](https://coverartarchive.org) (MusicBrainz)
 - Not in the Cover Art Archive? Search the web for the cover in your own browser, then drag
   the picture into Tagwell or copy and paste it
-- Lyrics: download plain or time-synced lyrics from [LRCLIB](https://lrclib.net), choose
-  between the versions it has for a song, and save lyrics as `.lrc` or `.txt` files
+- Lyrics: embed plain or time-synced lyrics from LRCLIB into your file
+- Export lyrics of the selected songs as .lrc for synced lyrics and .txt for plain
 - Drag files or folders onto the window, or open several files from your file manager into
   the same window
 - Follows your desktop's colours, font and icons on KDE Plasma, and light or dark mode elsewhere
