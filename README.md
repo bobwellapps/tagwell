@@ -17,6 +17,8 @@ FLAC, MP3, M4A (AAC/ALAC), OGG Vorbis and Opus files, one song or a whole album 
 - Edit many files at once, even of different formats: rows that differ between files
   show as *&lt;different in each file&gt;*
 - Rename a tag, or copy it into another tag, keeping each file's own value
+- Copy all or some tags, and the cover, from one file to others, or from a whole album
+  to another copy of it, track by track
 - Change the order of the tags (kept in FLAC, OGG and Opus files)
 - Copy a tag's value and paste it into any tag of any song
 - Undo and redo every change before you save
@@ -30,8 +32,8 @@ FLAC, MP3, M4A (AAC/ALAC), OGG Vorbis and Opus files, one song or a whole album 
   from the [Cover Art Archive](https://coverartarchive.org) (MusicBrainz)
 - Not in the Cover Art Archive? Search the web for the cover in your own browser, then drag
   the picture into Tagwell or copy and paste it
-- Lyrics: embed plain or time-synced lyrics from LRCLIB into your file
-- Export lyrics of the selected songs as .lrc for synced lyrics and .txt for plain
+- Lyrics: download plain or time-synced lyrics from [LRCLIB](https://lrclib.net), choose
+  between the versions it has for a song, and save lyrics as `.lrc` or `.txt` files
 - Drag files or folders onto the window, or open several files from your file manager into
   the same window
 - Follows your desktop's colours, font and icons on KDE Plasma, and light or dark mode elsewhere
@@ -87,6 +89,8 @@ entry is in `packaging/tagwell.desktop`.
 | Rename a tag | Select it and press Rename… or F2 |
 | Select several tags | Ctrl-click, Shift-click, or drag across them |
 | Change the order of tags | Select them and press the up and down arrows, or Alt+Up / Alt+Down |
+| Copy tags from one file to others | Select the file and press Copy to Files… (Ctrl+Shift+C), tick the tags and the files |
+| Copy tags from a whole album to another | Select its tracks and press Copy to Files…; each track is matched to one of the other files by track number |
 | Copy and paste a value | Select a tag and press Ctrl+C, then select a tag (in any song) and press Ctrl+V |
 | Empty a tag, or delete it | Remove Value keeps the tag with nothing in it; Delete takes it out completely |
 | Undo a change | Ctrl+Z (Ctrl+Shift+Z to redo), or the arrows under the tag list |

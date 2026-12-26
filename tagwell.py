@@ -105,6 +105,8 @@ class TextEditDialog(QDialog):
 
     def text(self):
         return self.edit.toPlainText()
+
+
 # Row info on the Tag cell: ("same", key, i), ("mixed", key) or ("missing", key)
 META = Qt.UserRole
 
@@ -208,7 +210,7 @@ class Pic:
 
 
 # ---------------------------------------------------------------- online covers
-USER_AGENT = "Tagwell/1.3 (https://github.com/bobwellapps/tagwell)"
+USER_AGENT = "Tagwell/1.4 (https://github.com/bobwellapps/tagwell)"
 SIZES = ["Medium (500 px)", "Large (1200 px)", "Original (full size)"]
 SIZE_KEYS = ["medium", "large", "largest"]
 
@@ -1334,6 +1336,7 @@ class LyricsDialog(QDialog):
         self.pool.shutdown(wait=False, cancel_futures=True)
         super().done(result)
 
+
 def _friendly_error(e):
     if isinstance(e, urllib.error.HTTPError):
         return {404: "not found", 503: "service busy, try again shortly"}.get(
@@ -1767,6 +1770,14 @@ class AudioFile:
             out.append((key, value))
         self.tags = out
 
+    def set_values(self, key, values):
+        """Give `key` these values, where the tag already is (or at the end)."""
+        at = next((n for n, (k, _) in enumerate(self.tags) if k == key), len(self.tags))
+        rest = [kv for kv in self.tags if kv[0] != key]
+        at -= sum(1 for k, _ in self.tags[:at] if k == key)
+        self.tags = rest[:at] + [(key, v) for v in values] + rest[at:]
+        getattr(self, "deleted_keys", set()).discard(key)
+
     def rename(self, key, new, i=None):
         self._map(key, i, lambda k, v: (new, v))
 
@@ -1814,8 +1825,6 @@ class AudioFile:
         self.fmt.write(self)
         self.original = list(self.tags)
         self.original_pics = list(self.pics)
-
-
 
 
 # ---------------------------------------------------------------- delegates
@@ -2012,7 +2021,239 @@ class PresetDialog(QDialog):
         self.accept()
 
 
-VERSION = "1.3"
+PICTURES_KEY = "\0pictures"  # the "Pictures" entry in CopyTagsDialog
+
+
+class CopyTagsDialog(QDialog):
+    """Pick tags of one file and the files to copy them to."""
+
+    def __init__(self, parent, source, files, checked_keys):
+        super().__init__(parent)
+        self.setWindowTitle("Copy tags to other files")
+        self.resize(760, 520)
+        self.source = source
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"Copy tags from <b>{source.name}</b> to other files."))
+
+        lists = QHBoxLayout()
+        self.tag_list = QListWidget()
+        keys = list(dict.fromkeys(k for k, _ in source.tags))
+        for k in keys:
+            vals = source.values(k)
+            text = f"{k}:  {text_summary(vals[0]) if vals else ''}"
+            if len(vals) > 1:
+                text += f"  (+{len(vals) - 1} more)"
+            self._add_check(self.tag_list, text, k, k in checked_keys)
+        if source.pics:
+            n = len(source.pics)
+            self._add_check(self.tag_list, f"Pictures ({n})", PICTURES_KEY, False)
+        self.file_list = QListWidget()
+        for f in files:
+            if f is not source:
+                self._add_check(self.file_list, f.name, f, False).setToolTip(f.path)
+        lists.addLayout(self._column("Tags", self.tag_list), 1)
+        lists.addLayout(self._column("Copy to", self.file_list), 1)
+        lay.addLayout(lists, 1)
+
+        self.replace = QRadioButton("Replace the values the files already have")
+        self.fill = QRadioButton("Only fill in tags the files don't have yet")
+        self.replace.setChecked(True)
+        lay.addWidget(self.replace)
+        lay.addWidget(self.fill)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok_btn = bb.button(QDialogButtonBox.Ok)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        for lst in (self.tag_list, self.file_list):
+            lst.itemChanged.connect(self._update_ok)
+        self._update_ok()
+
+    @staticmethod
+    def _add_check(lst, text, data, on):
+        item = QListWidgetItem(text)
+        item.setData(Qt.UserRole, data)
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        lst.addItem(item)
+        return item
+
+    @staticmethod
+    def _column(title, lst):
+        col = QVBoxLayout()
+        head = QHBoxLayout()
+        head.addWidget(_heading(title))
+        head.addStretch(1)
+        for label, state in (("All", Qt.Checked), ("None", Qt.Unchecked)):
+            b = QPushButton(label)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, s=state: [
+                lst.item(i).setCheckState(s) for i in range(lst.count())])
+            head.addWidget(b)
+        col.addLayout(head)
+        col.addWidget(lst, 1)
+        return col
+
+    @staticmethod
+    def _checked(lst):
+        return [lst.item(i).data(Qt.UserRole) for i in range(lst.count())
+                if lst.item(i).checkState() == Qt.Checked]
+
+    def keys(self):
+        return self._checked(self.tag_list)
+
+    def targets(self):
+        return self._checked(self.file_list)
+
+    def _update_ok(self):
+        k, t = len(self.keys()), len(self.targets())
+        self.ok_btn.setEnabled(bool(k and t))
+        self.ok_btn.setText(f"Copy {k} to {t} file{'s' if t != 1 else ''}" if k and t
+                            else "Copy")
+
+
+def _track_key(f):
+    """(disc, track) from the tags, or from a number at the start of the file name."""
+    def num(key):
+        m = re.match(r"\s*(\d+)", (f.values(key) or [""])[0])
+        return int(m.group(1)) if m else None
+    track = num("TRACKNUMBER")
+    if track is None:
+        m = re.match(r"\s*(\d+)", f.name)
+        track = int(m.group(1)) if m else None
+    return (num("DISCNUMBER") or 1, track) if track is not None else None
+
+
+def match_files(sources, candidates, by_track=True):
+    """Pair each source with a candidate: by disc and track number, or by list order.
+    Candidates in the folder that matches best are used first."""
+    folders = {}
+    for c in candidates:
+        folders.setdefault(os.path.dirname(c.path), []).append(c)
+    src_tracks = [_track_key(s) for s in sources]
+
+    def score(group):
+        if by_track:
+            keys = {_track_key(c) for c in group}
+            return sum(1 for t in src_tracks if t in keys)
+        return min(len(group), len(sources))
+
+    pool = sorted(folders.values(), key=score, reverse=True)
+    pool = [c for group in pool for c in group]
+    pairs, used = [], set()
+    for s, t in zip(sources, src_tracks):
+        match = None
+        if by_track and t is not None:
+            match = next((c for c in pool if id(c) not in used and _track_key(c) == t), None)
+        elif not by_track:
+            match = next((c for c in pool if id(c) not in used), None)
+        if match is not None:
+            used.add(id(match))
+        pairs.append((s, match))
+    return pairs
+
+
+class BatchCopyDialog(QDialog):
+    """Copy tags from several files to several others, one to one."""
+
+    def __init__(self, parent, sources, candidates):
+        super().__init__(parent)
+        self.setWindowTitle("Copy tags to other files")
+        self.resize(900, 560)
+        self.sources, self.candidates = sources, candidates
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"Copy tags from <b>{len(sources)} files</b> to other files, "
+                             "each to its own match."))
+
+        cols = QHBoxLayout()
+        self.tag_list = QListWidget()
+        keys = list(dict.fromkeys(k for f in sources for k, _ in f.tags))
+        for k in keys:
+            CopyTagsDialog._add_check(self.tag_list, k, k, True)
+        if any(f.pics for f in sources):
+            CopyTagsDialog._add_check(self.tag_list, "Pictures", PICTURES_KEY, False)
+        self.tag_list.itemChanged.connect(self._update_ok)
+        cols.addLayout(CopyTagsDialog._column("Tags", self.tag_list), 1)
+
+        right = QVBoxLayout()
+        head = QHBoxLayout()
+        head.addWidget(_heading("Copy each file to"))
+        head.addStretch(1)
+        head.addWidget(QLabel("Match by:"))
+        self.match_by = QComboBox()
+        self.match_by.addItems(["Track number", "Order in the list"])
+        self.match_by.currentIndexChanged.connect(self._auto_match)
+        head.addWidget(self.match_by)
+        right.addLayout(head)
+        self.pairs = QTableWidget(len(sources), 2)
+        self.pairs.setHorizontalHeaderLabels(["From", "To"])
+        self.pairs.verticalHeader().setVisible(False)
+        self.pairs.setSelectionMode(QAbstractItemView.NoSelection)
+        self.pairs.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.pairs.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.combos = []
+        for row, f in enumerate(sources):
+            item = QTableWidgetItem(f.name)
+            item.setFlags(Qt.ItemIsEnabled)
+            item.setToolTip(f.path)
+            self.pairs.setItem(row, 0, item)
+            combo = QComboBox()
+            combo.addItem("(don't copy)", None)
+            for c in candidates:
+                combo.addItem(c.name, c)
+                combo.setItemData(combo.count() - 1, c.path, Qt.ToolTipRole)
+            combo.currentIndexChanged.connect(self._update_ok)
+            self.pairs.setCellWidget(row, 1, combo)
+            self.combos.append(combo)
+        right.addWidget(self.pairs, 1)
+        cols.addLayout(right, 2)
+        lay.addLayout(cols, 1)
+
+        self.replace = QRadioButton("Replace the values the files already have")
+        self.fill = QRadioButton("Only fill in tags the files don't have yet")
+        self.replace.setChecked(True)
+        lay.addWidget(self.replace)
+        lay.addWidget(self.fill)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok_btn = bb.button(QDialogButtonBox.Ok)
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        by_track = all(_track_key(f) for f in sources)
+        self.match_by.setCurrentIndex(0 if by_track else 1)
+        self._auto_match()
+
+    def _auto_match(self):
+        by_track = self.match_by.currentIndex() == 0
+        for combo, (_, match) in zip(self.combos, match_files(
+                self.sources, self.candidates, by_track)):
+            combo.setCurrentIndex(0 if match is None else combo.findData(match))
+        self._update_ok()
+
+    def keys(self):
+        return CopyTagsDialog._checked(self.tag_list)
+
+    def chosen_pairs(self):
+        return [(s, c.currentData()) for s, c in zip(self.sources, self.combos)
+                if c.currentData() is not None]
+
+    def _update_ok(self):
+        k, t = len(self.keys()), len(self.chosen_pairs())
+        self.ok_btn.setEnabled(bool(k and t))
+        self.ok_btn.setText(f"Copy to {t} file{'s' if t != 1 else ''}" if k and t else "Copy")
+
+    def _accept(self):
+        targets = [t for _, t in self.chosen_pairs()]
+        if len(set(map(id, targets))) != len(targets):
+            QMessageBox.warning(self, "Copy tags", "Two files are set to copy into the same "
+                                "file. Give each one its own file, or choose (don't copy).")
+            return
+        self.accept()
+
+
+VERSION = "1.4"
 
 # ---------------------------------------------------------------- look and feel
 APP_NAME = "Tagwell"
@@ -2680,6 +2921,13 @@ class TagEditor(QMainWindow):
                              None, QKeySequence("Ctrl+T"), "Add a tag to the selected files")
         self.act_rename = A("Rename Tag…", self.rename_selected, ("edit-rename",), None,
                             QKeySequence(Qt.Key_F2), "Rename the selected tag (F2)")
+        self.act_copy_to_files = A("Copy Tags to Files…", self.copy_tags_to_files,
+                                   ("edit-copy", "document-duplicate"), None,
+                                   QKeySequence("Ctrl+Shift+C"),
+                                   "Copy all or some tags of the selected file to other "
+                                   "files. Select several files to copy each one to its "
+                                   "own match, e.g. tracks 1-7 to new tracks 1-7 "
+                                   "(Ctrl+Shift+C)")
         self.act_copy = A("Copy Tag To…", self.copy_selected, ("edit-copy",), None, None,
                           "Copy the selected tag into another tag. "
                           "Each file keeps its own value.")
@@ -2760,7 +3008,7 @@ class TagEditor(QMainWindow):
         for a in (self.act_add_files, self.act_add_folder, self.act_save, self.act_quit,
                   self.act_add_tag, self.act_rename, self.act_move_up, self.act_move_down,
                   self.act_undo, self.act_redo, self.act_copy_value, self.act_paste_value,
-                  self.act_preset_order):
+                  self.act_preset_order, self.act_copy_to_files):
             a.setShortcutContext(Qt.WindowShortcut)
             self.addAction(a)
 
@@ -2785,6 +3033,7 @@ class TagEditor(QMainWindow):
         self.file_list.setUniformItemSizes(True)
         self.file_list.itemSelectionChanged.connect(self._files_selected)
         self.file_list.setContextMenuPolicy(Qt.ActionsContextMenu)
+        self.file_list.addAction(self.act_copy_to_files)
         self.file_list.addAction(self.act_remove_files)
         self.file_list.addAction(self.act_clear_files)
         lay.addWidget(self.file_list, 1)
@@ -2959,7 +3208,7 @@ class TagEditor(QMainWindow):
         sep3 = QAction(self)
         sep3.setSeparator(True)
         for a in (self.act_undo, self.act_redo, sep2, self.act_copy_value, self.act_paste_value,
-                  sep3, self.act_rename, self.act_copy,
+                  self.act_copy_to_files, sep3, self.act_rename, self.act_copy,
                   self.act_clear_value, self.act_remove_tag, self.act_move_up,
                   self.act_move_down, sep, self.act_keep_extra):
             self.table.addAction(a)
@@ -2991,7 +3240,8 @@ class TagEditor(QMainWindow):
 
         btns = QHBoxLayout()
         btns.setSpacing(2)
-        for a, label in ((self.act_rename, "Rename…"), (self.act_copy, "Copy To…"),
+        for a, label in ((self.act_rename, "Rename…"), (self.act_copy, "Copy To Tag…"),
+                         (self.act_copy_to_files, "Copy to Files…"),
                          (self.act_clear_value, "Remove Value"), (self.act_remove_tag, "Delete")):
             btns.addWidget(_mirror_button(a, label))
         btns.addSpacing(4)
@@ -3132,7 +3382,6 @@ class TagEditor(QMainWindow):
         self.settings.setValue("window/main_split", self.splitter.saveState())
         self.settings.setValue("window/left_split", self.left_split.saveState())
         self.settings.sync()
-
 
     def _files_selected(self):
         if not self._selecting:
@@ -3770,6 +4019,7 @@ class TagEditor(QMainWindow):
                   self.act_rename, self.act_copy, self.act_remove_tag, self.act_lyrics,
                   self.act_export_lyrics):
             w.setEnabled(n > 0)
+        self.act_copy_to_files.setEnabled(0 < n < len(self.files))
         has_row = n > 0 and self.table.rowCount() > 0
         for a in (self.act_rename, self.act_copy, self.act_remove_tag, self.act_clear_value):
             a.setEnabled(has_row)
@@ -4118,6 +4368,63 @@ tags can only be moved (and put in the preset's order) in FLAC, OGG and Opus fil
         if missing:
             msg += f" ({missing} skipped: no {src} tag)"
         self.statusBar().showMessage(msg + " — not saved yet", 8000)
+
+    def copy_tags_to_files(self):
+        files = self.selected_files()
+        if not files or len(files) == len(self.files):
+            QMessageBox.information(self, "Copy tags", "Select the file or files to copy "
+                                    "tags from. The others in the list can be copied to.")
+            return
+        if len(files) > 1:
+            self._batch_copy(files)
+            return
+        source = files[0]
+        chosen = {self._row_meta(r)[1] for r in self._chosen_rows()
+                  if self._row_meta(r)[0] != "missing"}
+        if len(chosen) <= 1:  # several tags selected: tick those; otherwise all
+            chosen = {k for k, _ in source.tags}
+        dlg = CopyTagsDialog(self, source, self.files, chosen)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        keys, targets = dlg.keys(), dlg.targets()
+        for f in targets:
+            self._copy_tags(source, f, keys, dlg.fill.isChecked())
+        self.refresh_table()
+        self._update_labels()
+        n = len(targets)
+        self.statusBar().showMessage(
+            f"Copied {len(keys)} tag{'s' if len(keys) != 1 else ''} from {source.name} to "
+            f"{n} file{'s' if n != 1 else ''} — not saved yet (Ctrl+Z undoes it)", 8000)
+
+    def _batch_copy(self, sources):
+        candidates = [f for f in self.files if f not in sources]
+        dlg = BatchCopyDialog(self, sources, candidates)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        keys, pairs = dlg.keys(), dlg.chosen_pairs()
+        for src, dst in pairs:
+            self._copy_tags(src, dst, keys, dlg.fill.isChecked())
+        self.refresh_table()
+        self._update_labels()
+        n = len(pairs)
+        self.statusBar().showMessage(
+            f"Copied tags to {n} file{'s' if n != 1 else ''}, each from its match "
+            "— not saved yet (Ctrl+Z undoes it)", 8000)
+
+    @staticmethod
+    def _copy_tags(source, f, keys, fill_only):
+        order = [k for k, _ in source.tags]
+        for key in keys:
+            if key == PICTURES_KEY:
+                if source.pics and not (fill_only and f.pics):
+                    f.pics = list(source.pics)
+                continue
+            if not source.values(key) or (fill_only and not _blank(f.values(key))):
+                continue
+            had = bool(f.values(key))
+            f.set_values(key, source.values(key))
+            if not had:
+                f.place(key, order)
 
     def download_lyrics(self):
         files = self.selected_files()

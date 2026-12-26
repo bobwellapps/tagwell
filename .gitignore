@@ -27,3 +27,6 @@ snap/
 snap-tools/
 RELEASE-NOTES-*.md
 publish-to-github.sh
+
+# Snap Store banner and screenshots
+store-images/
